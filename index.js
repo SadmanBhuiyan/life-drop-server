@@ -7,6 +7,9 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 const app = express();
 const port = process.env.PORT || 8000;
 
+// Vercel and other proxies put the real client IP in X-Forwarded-For.
+app.set("trust proxy", 1);
+
 // Read URLs from the environment and remove any trailing slash so that
 // CORS origins and the JWKS URL always have the same shape.
 const stripTrailingSlash = (value) => String(value || "").replace(/\/+$/, "");
@@ -27,6 +30,57 @@ app.use(
   })
 );
 app.use(express.json({ limit: "10mb" }));
+
+// ---------- Simple in-memory rate limiting ----------
+
+// Protects public forms from accidental double clicks and basic abuse. Each
+// server instance keeps its own counter, which is enough for this project.
+const rateLimitStore = new Map();
+
+const createRateLimit = (name, { windowMs, max, message }) => {
+  return (req, res, next) => {
+    const now = Date.now();
+    const key = `${name}:${req.ip || "unknown"}`;
+    const entry = rateLimitStore.get(key);
+
+    if (rateLimitStore.size > 1000) {
+      for (const [storedKey, stored] of rateLimitStore) {
+        if (stored.resetAt <= now) rateLimitStore.delete(storedKey);
+      }
+    }
+
+    if (!entry || entry.resetAt <= now) {
+      rateLimitStore.set(key, { count: 1, resetAt: now + windowMs });
+      return next();
+    }
+
+    if (entry.count >= max) {
+      res.set("Retry-After", String(Math.ceil((entry.resetAt - now) / 1000)));
+      return res.status(429).json({ message });
+    }
+
+    entry.count += 1;
+    next();
+  };
+};
+
+const contactLimiter = createRateLimit("contact", {
+  windowMs: 10 * 60 * 1000,
+  max: 10,
+  message: "Too many contact messages. Please try again a little later.",
+});
+
+const chatbotLimiter = createRateLimit("chatbot", {
+  windowMs: 60 * 1000,
+  max: 20,
+  message: "You are sending questions too quickly. Please wait a moment.",
+});
+
+const uploadLimiter = createRateLimit("uploads", {
+  windowMs: 10 * 60 * 1000,
+  max: 20,
+  message: "Too many uploads. Please try again a little later.",
+});
 
 // ---------- MongoDB ----------
 
@@ -486,7 +540,7 @@ app.get("/api/health", (req, res) => {
   });
 });
 
-app.post("/api/contact", ensureDatabase, async (req, res) => {
+app.post("/api/contact", contactLimiter, ensureDatabase, async (req, res) => {
   const name = cleanText(req.body?.name);
   const email = cleanText(req.body?.email);
   const message = cleanText(req.body?.message);
@@ -517,7 +571,7 @@ app.post("/api/contact", ensureDatabase, async (req, res) => {
   res.status(201).json({ message: "Your message has been sent to the Life Drop team" });
 });
 
-app.post("/api/chatbot", async (req, res) => {
+app.post("/api/chatbot", chatbotLimiter, async (req, res) => {
   const message = cleanText(req.body?.message);
 
   if (!message) {
@@ -648,7 +702,7 @@ app.patch("/api/profile", verifyToken, loadAccount, async (req, res) => {
 
 // ---------- Uploads (ImgBB) ----------
 
-app.post("/api/uploads", async (req, res) => {
+app.post("/api/uploads", uploadLimiter, async (req, res) => {
   const apiKey = process.env.IMGBB_API_KEY;
 
   if (!apiKey) {
