@@ -1444,9 +1444,22 @@ app.use((error, req, res, next) => {
 
 // On Vercel the app is exported instead of listening on a local port.
 if (!process.env.VERCEL) {
-  app.listen(port, () => {
+  const server = app.listen(port, () => {
     console.log(`Life Drop server listening on port ${port}`);
   });
+
+  const shutdown = (signal) => {
+    console.log(`${signal} received, shutting down Life Drop server...`);
+    server.close(async () => {
+      if (client) {
+        await client.close().catch(() => {});
+      }
+      process.exit(0);
+    });
+  };
+
+  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
 }
 
 export default app;
