@@ -559,6 +559,17 @@ app.get("/api/health", (req, res) => {
   });
 });
 
+// Public feature flags let the client show helpful messages without exposing
+// any secret values.
+app.get("/api/meta", (req, res) => {
+  res.json({
+    paymentGateway: process.env.PAYMENT_GATEWAY || "manual",
+    imageUploadsEnabled: Boolean(process.env.IMGBB_API_KEY),
+    chatbotMode: process.env.GEMINI_API_KEY ? "ai" : "guide",
+    databaseConnected: Boolean(db),
+  });
+});
+
 app.post("/api/contact", contactLimiter, ensureDatabase, async (req, res) => {
   const name = cleanText(req.body?.name);
   const email = cleanText(req.body?.email);
