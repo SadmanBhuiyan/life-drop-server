@@ -1,6 +1,7 @@
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
+import { randomUUID } from "node:crypto";
 import { MongoClient, ObjectId } from "mongodb";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 
@@ -49,6 +50,8 @@ app.use(
   })
 );
 app.use(express.json({ limit: "10mb" }));
+// SSLCommerz sends its callback fields as application/x-www-form-urlencoded.
+app.use(express.urlencoded({ extended: true }));
 
 // ---------- Simple in-memory rate limiting ----------
 
@@ -116,6 +119,7 @@ let users = null;
 let donationRequests = null;
 let funds = null;
 let contactMessages = null;
+let payments = null;
 
 export async function connectToMongoDB() {
   if (!client) {
@@ -132,6 +136,7 @@ export async function connectToMongoDB() {
     donationRequests = db.collection("donationRequests");
     funds = db.collection("funds");
     contactMessages = db.collection("contactMessages");
+    payments = db.collection("payments");
 
     await Promise.all([
       donationRequests
@@ -141,6 +146,15 @@ export async function connectToMongoDB() {
         .createIndex({ requesterId: 1, createdAt: -1 })
         .catch(() => {}),
       funds.createIndex({ date: -1 }).catch(() => {}),
+      funds
+        .createIndex(
+          { paymentReference: 1 },
+          { unique: true, partialFilterExpression: { paymentReference: { $type: "string" } } }
+        )
+        .catch(() => {}),
+      payments
+        .createIndex({ tranId: 1 }, { unique: true, sparse: true })
+        .catch(() => {}),
       users
         .createIndex({ bloodGroup: 1, district: 1, upazila: 1 })
         .catch(() => {}),
@@ -576,6 +590,59 @@ async function getChatReply(message) {
     return { reply: getLocalChatReply(message), source: "guide" };
   }
 }
+
+// ---------- Funding payment helpers ----------
+
+const getPaymentGateway = () => cleanText(process.env.PAYMENT_GATEWAY).toLowerCase();
+
+const readFundingAmount = (value) => {
+  const amount = Number(value);
+
+  if (!Number.isFinite(amount) || amount < 1) {
+    return { error: "Please enter a valid funding amount of at least 1" };
+  }
+
+  if (amount > 10000000) {
+    return { error: "Funding amount is too large" };
+  }
+
+  return { amount: Math.round(amount * 100) / 100 };
+};
+
+const sslcommerzBaseUrl = () =>
+  String(process.env.SSLCOMMERZ_IS_LIVE).toLowerCase() === "true"
+    ? "https://securepay.sslcommerz.com"
+    : "https://sandbox.sslcommerz.com";
+
+// Saves one funding record. A payment reference (Stripe session id or
+// SSLCommerz transaction id) makes this safe to call twice for the same payment.
+const recordFunding = async ({
+  account,
+  amount,
+  gateway = "manual",
+  reference = null,
+  extra = {},
+}) => {
+  if (reference) {
+    const existing = await funds.findOne({ paymentReference: reference });
+    if (existing) return { fund: existing, duplicate: true };
+  }
+
+  const document = {
+    userId: account._id.toString(),
+    userName: account.name || "",
+    userEmail: account.email || "",
+    amount,
+    date: new Date(),
+    paymentMethod: gateway,
+    status: "completed",
+    ...(reference ? { paymentReference: reference } : {}),
+    ...extra,
+  };
+
+  const result = await funds.insertOne(document);
+  return { fund: { ...document, _id: result.insertedId }, duplicate: false };
+};
 
 // ---------- Public routes ----------
 
@@ -1400,34 +1467,21 @@ app.get("/api/funds", verifyToken, loadAccount, async (req, res) => {
 });
 
 app.post("/api/funds", verifyToken, loadAccount, async (req, res) => {
-  const amount = Number(req.body?.amount);
+  const { amount, error } = readFundingAmount(req.body?.amount);
 
-  if (!Number.isFinite(amount) || amount < 1) {
-    return res
-      .status(400)
-      .json({ message: "Please enter a valid funding amount of at least 1" });
+  if (error) {
+    return res.status(400).json({ message: error });
   }
 
-  if (amount > 10000000) {
-    return res.status(400).json({ message: "Funding amount is too large" });
-  }
-
-  const roundedAmount = Math.round(amount * 100) / 100;
-  const document = {
-    userId: req.account._id.toString(),
-    userName: req.account.name || "",
-    userEmail: req.account.email || "",
-    amount: roundedAmount,
-    date: new Date(),
-    paymentMethod: process.env.PAYMENT_GATEWAY || "manual",
-    status: "completed",
-  };
-
-  const result = await funds.insertOne(document);
+  const { fund } = await recordFunding({
+    account: req.account,
+    amount,
+    gateway: "manual",
+  });
 
   res.status(201).json({
     message: "Thank you for supporting Life Drop!",
-    fund: withId({ ...document, _id: result.insertedId }),
+    fund: withId(fund),
   });
 });
 
