@@ -1240,6 +1240,7 @@ app.get(
   requireRole("admin"),
   async (req, res) => {
     const status = cleanText(req.query.status);
+    const role = cleanText(req.query.role);
     const search = cleanText(req.query.search);
     const { page, limit, skip } = parsePagination(req.query, 10, 50);
     const query = {};
@@ -1249,6 +1250,13 @@ app.get(
         return res.status(400).json({ message: "Invalid user status" });
       }
       query.status = status;
+    }
+
+    if (role && role !== "All") {
+      if (!USER_ROLES.includes(role)) {
+        return res.status(400).json({ message: "Invalid user role" });
+      }
+      query.role = role;
     }
 
     if (search) {
