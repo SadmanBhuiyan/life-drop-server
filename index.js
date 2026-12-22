@@ -644,6 +644,68 @@ const recordFunding = async ({
   return { fund: { ...document, _id: result.insertedId }, duplicate: false };
 };
 
+async function createStripeCheckout(account, amount) {
+  const secretKey = cleanText(process.env.STRIPE_SECRET_KEY);
+
+  if (!secretKey) {
+    return {
+      status: 503,
+      message:
+        "Stripe is not configured yet. Add STRIPE_SECRET_KEY to life-drop-server/.env.",
+    };
+  }
+
+  const params = new URLSearchParams();
+  params.set("mode", "payment");
+  params.set(
+    "success_url",
+    `${clientUrl}/funding?payment=success&session_id={CHECKOUT_SESSION_ID}`
+  );
+  params.set("cancel_url", `${clientUrl}/funding?payment=cancel`);
+  params.set("customer_email", account.email || "");
+  params.set("client_reference_id", account._id.toString());
+  params.set("metadata[userId]", account._id.toString());
+  params.set("metadata[userName]", account.name || "");
+  params.set("metadata[amount]", String(amount));
+  params.set("line_items[0][price_data][currency]", "bdt");
+  params.set(
+    "line_items[0][price_data][product_data][name]",
+    "Life Drop Funding"
+  );
+  params.set(
+    "line_items[0][price_data][unit_amount]",
+    String(Math.round(amount * 100))
+  );
+  params.set("line_items[0][quantity]", "1");
+
+  try {
+    const response = await fetch("https://api.stripe.com/v1/checkout/sessions", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${secretKey}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: params,
+    });
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok || !data.url) {
+      return {
+        status: 502,
+        message: data?.error?.message || "Could not start Stripe checkout",
+      };
+    }
+
+    return {
+      status: 200,
+      data: { gateway: "stripe", url: data.url, sessionId: data.id },
+    };
+  } catch (error) {
+    console.error("Stripe checkout failed:", error.message);
+    return { status: 502, message: "Could not reach Stripe right now" };
+  }
+}
+
 // ---------- Public routes ----------
 
 app.get("/", (req, res) => {
@@ -1484,6 +1546,129 @@ app.post("/api/funds", verifyToken, loadAccount, async (req, res) => {
     fund: withId(fund),
   });
 });
+
+// Starts an online payment when Stripe or SSLCommerz is configured. Without a
+// gateway, the client falls back to the manual funding endpoint above.
+app.post(
+  "/api/payments/checkout",
+  verifyToken,
+  loadAccount,
+  async (req, res) => {
+    const { amount, error } = readFundingAmount(req.body?.amount);
+
+    if (error) {
+      return res.status(400).json({ message: error });
+    }
+
+    const gateway = getPaymentGateway();
+
+    if (gateway === "stripe") {
+      const result = await createStripeCheckout(req.account, amount);
+      if (result.status !== 200) {
+        return res.status(result.status).json({ message: result.message });
+      }
+      return res.json(result.data);
+    }
+
+    if (gateway === "sslcommerz") {
+      return res.status(503).json({
+        message:
+          "SSLCommerz is not configured yet. Add SSLCOMMERZ_STORE_ID and SSLCOMMERZ_STORE_PASSWORD to life-drop-server/.env.",
+      });
+    }
+
+    if (gateway && gateway !== "manual") {
+      return res.status(500).json({
+        message: "Unsupported PAYMENT_GATEWAY. Use stripe or sslcommerz.",
+      });
+    }
+
+    res.json({
+      gateway: "manual",
+      url: null,
+      message:
+        "No online payment gateway is configured; funding will be recorded directly.",
+    });
+  }
+);
+
+// Confirms a completed Stripe Checkout session and records the funding once.
+app.get(
+  "/api/payments/verify",
+  verifyToken,
+  loadAccount,
+  async (req, res) => {
+    const sessionId = cleanText(req.query.session_id);
+
+    if (!sessionId) {
+      return res.status(400).json({ message: "session_id is required" });
+    }
+
+    const secretKey = cleanText(process.env.STRIPE_SECRET_KEY);
+
+    if (!secretKey) {
+      return res.status(503).json({
+        message:
+          "Stripe is not configured yet. Add STRIPE_SECRET_KEY to life-drop-server/.env.",
+      });
+    }
+
+    try {
+      const response = await fetch(
+        `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`,
+        { headers: { Authorization: `Bearer ${secretKey}` } }
+      );
+      const session = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        return res.status(502).json({
+          message: session?.error?.message || "Could not verify Stripe payment",
+        });
+      }
+
+      if (session.payment_status !== "paid") {
+        return res
+          .status(400)
+          .json({ message: "Payment is not completed yet" });
+      }
+
+      if (session.metadata?.userId !== req.account._id.toString()) {
+        return res
+          .status(403)
+          .json({ message: "This payment belongs to another account" });
+      }
+
+      const amount =
+        Number(session.metadata?.amount) ||
+        Number(session.amount_total || 0) / 100;
+
+      if (!Number.isFinite(amount) || amount < 1) {
+        return res
+          .status(400)
+          .json({ message: "Could not read the payment amount" });
+      }
+
+      const { fund, duplicate } = await recordFunding({
+        account: req.account,
+        amount: Math.round(amount * 100) / 100,
+        gateway: "stripe",
+        reference: session.id,
+        extra: { stripeSessionId: session.id },
+      });
+
+      res.json({
+        message: duplicate
+          ? "Payment already recorded"
+          : "Thank you for supporting Life Drop!",
+        fund: withId(fund),
+        duplicate,
+      });
+    } catch (verifyError) {
+      console.error("Stripe verification failed:", verifyError.message);
+      res.status(502).json({ message: "Could not reach Stripe right now" });
+    }
+  }
+);
 
 // ---------- Error handling ----------
 
