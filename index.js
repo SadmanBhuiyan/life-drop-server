@@ -1610,12 +1610,16 @@ app.patch(
 // ---------- Funding ----------
 
 app.get("/api/funds", verifyToken, loadAccount, async (req, res) => {
-  const items = await funds.find({}).sort({ date: -1 }).limit(200).toArray();
-  const total = items.reduce((sum, item) => sum + Number(item.amount || 0), 0);
+  const [items, totals] = await Promise.all([
+    funds.find({}).sort({ date: -1 }).limit(200).toArray(),
+    funds
+      .aggregate([{ $group: { _id: null, total: { $sum: "$amount" } } }])
+      .toArray(),
+  ]);
 
   res.json({
     funds: items.map(withId),
-    total,
+    total: totals[0]?.total || 0,
   });
 });
 
