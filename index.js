@@ -855,6 +855,9 @@ app.post(
       donorId: null,
       donorName: null,
       donorEmail: null,
+      donorConfirmedAt: null,
+      statusUpdatedAt: now,
+      statusUpdatedBy: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -990,15 +993,20 @@ app.post(
       });
     }
 
+    const now = new Date();
+    const actorId = req.account._id.toString();
     const result = await donationRequests.findOneAndUpdate(
       { _id: id, status: "pending" },
       {
         $set: {
           status: "inprogress",
-          donorId: req.account._id.toString(),
+          donorId: actorId,
           donorName: req.account.name || "",
           donorEmail: req.account.email || "",
-          updatedAt: new Date(),
+          donorConfirmedAt: now,
+          statusUpdatedAt: now,
+          statusUpdatedBy: actorId,
+          updatedAt: now,
         },
       },
       { returnDocument: "after" }
@@ -1068,12 +1076,19 @@ app.patch(
         .json({ message: "You do not have permission to do that" });
     }
 
-    const updates = { status, updatedAt: new Date() };
+    const now = new Date();
+    const updates = {
+      status,
+      statusUpdatedAt: now,
+      statusUpdatedBy: req.account._id.toString(),
+      updatedAt: now,
+    };
 
     if (status === "pending") {
       updates.donorId = null;
       updates.donorName = null;
       updates.donorEmail = null;
+      updates.donorConfirmedAt = null;
     }
 
     const result = await donationRequests.findOneAndUpdate(
