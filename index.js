@@ -19,13 +19,32 @@ const clientUrl = stripTrailingSlash(
     "http://localhost:3000"
 );
 
+// CLIENT_URL is the main deployed client. Extra comma-separated origins can
+// be added with ALLOWED_ORIGINS, and Life Drop Vercel preview URLs are allowed.
+const extraOrigins = String(process.env.ALLOWED_ORIGINS || "")
+  .split(",")
+  .map((origin) => stripTrailingSlash(origin.trim()))
+  .filter(Boolean);
+
+const allowedOrigins = new Set([
+  clientUrl,
+  "http://localhost:3000",
+  "http://127.0.0.1:3000",
+  ...extraOrigins,
+]);
+
+const isAllowedOrigin = (origin) => {
+  if (!origin) return true;
+  if (allowedOrigins.has(stripTrailingSlash(origin))) return true;
+  return /^https:\/\/life-drop[a-z0-9-]*\.vercel\.app$/i.test(origin);
+};
+
 app.use(
   cors({
-    origin: [
-      clientUrl,
-      "http://localhost:3000",
-      "http://127.0.0.1:3000",
-    ],
+    origin: (origin, callback) => {
+      if (isAllowedOrigin(origin)) return callback(null, true);
+      return callback(null, false);
+    },
     credentials: true,
   })
 );
