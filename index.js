@@ -556,6 +556,11 @@ app.get("/api/health", (req, res) => {
   res.json({
     status: "ok",
     database: db ? "connected" : "not connected",
+    features: {
+      imageUploads: Boolean(process.env.IMGBB_API_KEY),
+      aiChatbot: Boolean(process.env.GEMINI_API_KEY),
+      paymentGateway: process.env.PAYMENT_GATEWAY || "manual",
+    },
   });
 });
 
