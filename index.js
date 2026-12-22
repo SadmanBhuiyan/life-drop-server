@@ -669,9 +669,21 @@ app.get("/api/donors/search", ensureDatabase, async (req, res) => {
   const bloodGroup = cleanText(req.query.bloodGroup);
   const district = cleanText(req.query.district);
   const upazila = cleanText(req.query.upazila);
+  const limit = Math.min(
+    100,
+    Math.max(1, Number.parseInt(req.query.limit, 10) || 50)
+  );
 
   if (!bloodGroup && !district && !upazila) {
     return res.json({ donors: [], total: 0 });
+  }
+
+  if (bloodGroup && !BLOOD_GROUPS.includes(bloodGroup)) {
+    return res.status(400).json({ message: "Invalid blood group filter" });
+  }
+
+  if (district.length > 120 || upazila.length > 120) {
+    return res.status(400).json({ message: "Invalid location filter" });
   }
 
   const query = { status: "active" };
@@ -679,11 +691,10 @@ app.get("/api/donors/search", ensureDatabase, async (req, res) => {
   if (district) query.district = district;
   if (upazila) query.upazila = upazila;
 
-  const donors = await users
-    .find(query)
-    .sort({ createdAt: -1 })
-    .limit(100)
-    .toArray();
+  const [donors, total] = await Promise.all([
+    users.find(query).sort({ createdAt: -1 }).limit(limit).toArray(),
+    users.countDocuments(query),
+  ]);
 
   res.json({
     donors: donors.map((user) => ({
@@ -694,7 +705,7 @@ app.get("/api/donors/search", ensureDatabase, async (req, res) => {
       district: user.district || "",
       upazila: user.upazila || "",
     })),
-    total: donors.length,
+    total,
   });
 });
 
