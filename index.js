@@ -250,11 +250,42 @@ const readDonationRequestFields = (body = {}) => {
     return { error: "Please choose a valid blood group" };
   }
 
+  const shortFields = [
+    ["recipientName", 120],
+    ["recipientDistrict", 120],
+    ["recipientUpazila", 120],
+    ["hospitalName", 200],
+    ["fullAddress", 300],
+  ];
+
+  for (const [key, maxLength] of shortFields) {
+    if (fields[key].length > maxLength) {
+      return { error: `${labels[key]} must be ${maxLength} characters or less` };
+    }
+  }
+
   if (!/^\d{4}-\d{2}-\d{2}$/.test(fields.donationDate)) {
     return { error: "Please choose a valid donation date" };
   }
 
+  const [year, month, day] = fields.donationDate.split("-").map(Number);
+  const parsedDate = new Date(Date.UTC(year, month - 1, day));
+
+  if (
+    parsedDate.getUTCFullYear() !== year ||
+    parsedDate.getUTCMonth() !== month - 1 ||
+    parsedDate.getUTCDate() !== day
+  ) {
+    return { error: "Please choose a valid donation date" };
+  }
+
   if (!/^\d{2}:\d{2}$/.test(fields.donationTime)) {
+    return { error: "Please choose a valid donation time" };
+  }
+
+  const [hours, minutes] = fields.donationTime.split(":").map(Number);
+
+  if (hours > 23 || minutes > 59) {
     return { error: "Please choose a valid donation time" };
   }
 
@@ -759,6 +790,12 @@ app.post("/api/uploads", uploadLimiter, async (req, res) => {
     return res
       .status(400)
       .json({ message: "Please upload a PNG, JPG, WEBP or GIF image" });
+  }
+
+  if (match[2].length > 3 * 1024 * 1024) {
+    return res
+      .status(400)
+      .json({ message: "Image is too large. Please choose an image under 2 MB." });
   }
 
   try {
