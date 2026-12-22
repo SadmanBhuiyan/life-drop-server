@@ -580,7 +580,20 @@ async function getChatReply(message) {
 // ---------- Public routes ----------
 
 app.get("/", (req, res) => {
-  res.json({ message: "Life Drop API is running", status: "ok" });
+  res.json({
+    name: "Life Drop API",
+    status: "ok",
+    version: "1.0.0",
+    database: db ? "connected" : "not connected",
+    endpoints: {
+      health: "/api/health",
+      meta: "/api/meta",
+      publicRequests: "/api/donation-requests",
+      donorSearch: "/api/donors/search",
+      contact: "/api/contact",
+      chatbot: "/api/chatbot",
+    },
+  });
 });
 
 app.get("/api/health", (req, res) => {
