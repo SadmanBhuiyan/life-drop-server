@@ -1,7 +1,7 @@
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
-import { MongoClient } from "mongodb";
+import { MongoClient, ObjectId } from "mongodb";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 
 const app = express();
@@ -9,7 +9,7 @@ const port = process.env.PORT || 8000;
 
 // Read URLs from the environment and remove any trailing slash so that
 // CORS origins and the JWKS URL always have the same shape.
-const stripTrailingSlash = (value) => value.replace(/\/+$/, "");
+const stripTrailingSlash = (value) => String(value || "").replace(/\/+$/, "");
 const clientUrl = stripTrailingSlash(
   process.env.CLIENT_URL ||
     process.env.BETTER_AUTH_URL ||
@@ -18,11 +18,15 @@ const clientUrl = stripTrailingSlash(
 
 app.use(
   cors({
-    origin: [clientUrl, "http://localhost:3000"],
+    origin: [
+      clientUrl,
+      "http://localhost:3000",
+      "http://127.0.0.1:3000",
+    ],
     credentials: true,
   })
 );
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "10mb" }));
 
 // ---------- MongoDB ----------
 
@@ -33,12 +37,17 @@ const client = process.env.MONGODB_URI
       serverSelectionTimeoutMS: 5000,
     })
   : null;
+
 let db = null;
+let users = null;
+let donationRequests = null;
+let funds = null;
+let contactMessages = null;
 
 export async function connectToMongoDB() {
   if (!client) {
     console.warn(
-      "MONGODB_URI is not set. Add it to life-drop-server/.env to connect to MongoDB."
+      "MONGODB_URI is not set. Add it to life-drop-server/.env to use the database."
     );
     return null;
   }
@@ -46,7 +55,25 @@ export async function connectToMongoDB() {
   try {
     await client.connect();
     db = client.db("life_drop");
-    console.log("You successfully connected to MongoDB!");
+    users = db.collection("user");
+    donationRequests = db.collection("donationRequests");
+    funds = db.collection("funds");
+    contactMessages = db.collection("contactMessages");
+
+    await Promise.all([
+      donationRequests
+        .createIndex({ status: 1, createdAt: -1 })
+        .catch(() => {}),
+      donationRequests
+        .createIndex({ requesterId: 1, createdAt: -1 })
+        .catch(() => {}),
+      funds.createIndex({ date: -1 }).catch(() => {}),
+      users
+        .createIndex({ bloodGroup: 1, district: 1, upazila: 1 })
+        .catch(() => {}),
+    ]);
+
+    console.log("You successfully connected to MongoDB (life_drop)!");
     return client;
   } catch (error) {
     console.error("MongoDB connection failed:", error.message);
@@ -56,21 +83,128 @@ export async function connectToMongoDB() {
 
 await connectToMongoDB();
 
+// ---------- Shared helpers ----------
+
+const BLOOD_GROUPS = ["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"];
+const REQUEST_STATUSES = ["pending", "inprogress", "done", "canceled"];
+const USER_STATUSES = ["active", "blocked"];
+const USER_ROLES = ["donor", "volunteer", "admin"];
+
+const parseObjectId = (value) => {
+  if (!value || !ObjectId.isValid(String(value))) return null;
+  return new ObjectId(String(value));
+};
+
+const withId = (doc) => {
+  if (!doc) return null;
+  return { ...doc, _id: doc._id.toString(), id: doc._id.toString() };
+};
+
+const cleanText = (value) => String(value ?? "").trim();
+
+const isNonEmpty = (value) =>
+  typeof value === "string" && value.trim().length > 0;
+
+const escapeRegex = (value) =>
+  String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const publicUser = (user) => ({
+  id: user._id.toString(),
+  _id: user._id.toString(),
+  name: user.name || "",
+  email: user.email || "",
+  image: user.image || "",
+  role: user.role || "donor",
+  status: user.status || "active",
+  bloodGroup: user.bloodGroup || "",
+  district: user.district || "",
+  upazila: user.upazila || "",
+  createdAt: user.createdAt || null,
+});
+
+const parsePagination = (query, defaultLimit = 10, maxLimit = 50) => {
+  const page = Math.max(1, Number.parseInt(query.page, 10) || 1);
+  const limit = Math.min(
+    maxLimit,
+    Math.max(1, Number.parseInt(query.limit, 10) || defaultLimit)
+  );
+  return { page, limit, skip: (page - 1) * limit };
+};
+
+const ensureDatabase = (req, res, next) => {
+  if (!db) {
+    return res.status(503).json({
+      message:
+        "Database is not connected yet. Add MONGODB_URI to life-drop-server/.env and restart the server.",
+    });
+  }
+  next();
+};
+
+// Validates the body of a create/edit donation request.
+const readDonationRequestFields = (body = {}) => {
+  const fields = {
+    recipientName: cleanText(body.recipientName),
+    recipientDistrict: cleanText(body.recipientDistrict),
+    recipientUpazila: cleanText(body.recipientUpazila),
+    hospitalName: cleanText(body.hospitalName),
+    fullAddress: cleanText(body.fullAddress),
+    bloodGroup: cleanText(body.bloodGroup),
+    donationDate: cleanText(body.donationDate),
+    donationTime: cleanText(body.donationTime),
+    message: cleanText(body.message),
+  };
+
+  const labels = {
+    recipientName: "Recipient name",
+    recipientDistrict: "Recipient district",
+    recipientUpazila: "Recipient upazila",
+    hospitalName: "Hospital name",
+    fullAddress: "Full address",
+    bloodGroup: "Blood group",
+    donationDate: "Donation date",
+    donationTime: "Donation time",
+    message: "Request message",
+  };
+
+  for (const [key, label] of Object.entries(labels)) {
+    if (!fields[key]) {
+      return { error: `${label} is required` };
+    }
+  }
+
+  if (!BLOOD_GROUPS.includes(fields.bloodGroup)) {
+    return { error: "Please choose a valid blood group" };
+  }
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(fields.donationDate)) {
+    return { error: "Please choose a valid donation date" };
+  }
+
+  if (!/^\d{2}:\d{2}$/.test(fields.donationTime)) {
+    return { error: "Please choose a valid donation time" };
+  }
+
+  if (fields.message.length > 2000) {
+    return { error: "Request message must be 2000 characters or less" };
+  }
+
+  return { fields };
+};
+
 // ---------- JWT verification ----------
 
 // Better Auth publishes its public signing keys at /api/auth/jwks.
-const jwks = createRemoteJWKSet(
-  new URL(`${clientUrl}/api/auth/jwks`)
-);
+const jwks = createRemoteJWKSet(new URL(`${clientUrl}/api/auth/jwks`));
 
 export async function verifyToken(req, res, next) {
-  const authHeader = req.headers.authorization;
+  const authHeader = req.headers.authorization || "";
 
-  if (!authHeader) {
+  if (!authHeader.startsWith("Bearer ")) {
     return res.status(401).json({ message: "Unauthorized!" });
   }
 
-  const token = authHeader.split(" ")[1];
+  const token = authHeader.slice(7).trim();
 
   if (!token) {
     return res.status(401).json({ message: "Unauthorized!" });
@@ -80,14 +214,59 @@ export async function verifyToken(req, res, next) {
     const { payload } = await jwtVerify(token, jwks);
     req.user = payload;
     next();
-  } catch (error) {
-    return res.status(401).json({ message: "Invalid or expired token" });
+  } catch {
+    return res
+      .status(401)
+      .json({ message: "Your session is invalid or expired. Please sign in again." });
   }
+}
+
+// Loads the newest user data from MongoDB, so role changes and blocks take
+// effect immediately even before the JWT expires.
+export async function loadAccount(req, res, next) {
+  if (!db) {
+    return res.status(503).json({
+      message:
+        "Database is not connected yet. Add MONGODB_URI to life-drop-server/.env and restart the server.",
+    });
+  }
+
+  const userId = parseObjectId(req.user?.id);
+
+  if (!userId) {
+    return res.status(401).json({ message: "Invalid session" });
+  }
+
+  const account = await users.findOne({ _id: userId });
+
+  if (!account) {
+    return res.status(401).json({ message: "Your account was not found" });
+  }
+
+  if (account.status === "blocked") {
+    return res
+      .status(403)
+      .json({ message: "Your account has been blocked by an admin" });
+  }
+
+  req.account = account;
+  req.user = {
+    ...req.user,
+    id: account._id.toString(),
+    name: account.name,
+    email: account.email,
+    role: account.role || "donor",
+    status: account.status || "active",
+  };
+
+  next();
 }
 
 export function requireRole(...roles) {
   return (req, res, next) => {
-    if (!req.user || !roles.includes(req.user.role)) {
+    const role = req.account?.role || req.user?.role;
+
+    if (!role || !roles.includes(role)) {
       return res
         .status(403)
         .json({ message: "You do not have permission to do that" });
@@ -97,7 +276,204 @@ export function requireRole(...roles) {
   };
 }
 
-// ---------- Routes ----------
+// ---------- Dashboard statistics ----------
+
+const emptyStatusCounts = () => ({
+  pending: 0,
+  inprogress: 0,
+  done: 0,
+  canceled: 0,
+});
+
+const statusCountsFromRows = (rows) => {
+  const counts = emptyStatusCounts();
+  for (const row of rows) {
+    if (row._id in counts) counts[row._id] = row.count;
+  }
+  return counts;
+};
+
+const dayKey = (date) => date.toISOString().slice(0, 10);
+
+const monthKey = (date) => date.toISOString().slice(0, 7);
+
+const makeDailySeries = (matchFilter, days = 7) => {
+  const start = new Date();
+  start.setUTCHours(0, 0, 0, 0);
+  start.setUTCDate(start.getUTCDate() - (days - 1));
+  return { start, days };
+};
+
+const aggregateDailyCounts = async (matchFilter) => {
+  const { start, days } = makeDailySeries(matchFilter);
+  const rows = await donationRequests
+    .aggregate([
+      { $match: { ...matchFilter, createdAt: { $gte: start } } },
+      {
+        $group: {
+          _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
+          count: { $sum: 1 },
+        },
+      },
+    ])
+    .toArray();
+
+  const counts = new Map(rows.map((row) => [row._id, row.count]));
+  const series = [];
+
+  for (let index = 0; index < days; index += 1) {
+    const date = new Date(start);
+    date.setUTCDate(start.getUTCDate() + index);
+    series.push({
+      key: dayKey(date),
+      label: date.toLocaleDateString("en-GB", {
+        day: "numeric",
+        month: "short",
+        timeZone: "UTC",
+      }),
+      count: counts.get(dayKey(date)) || 0,
+    });
+  }
+
+  return series;
+};
+
+const aggregateMonthlyCounts = async (matchFilter) => {
+  const now = new Date();
+  const start = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5, 1)
+  );
+
+  const rows = await donationRequests
+    .aggregate([
+      { $match: { ...matchFilter, createdAt: { $gte: start } } },
+      {
+        $group: {
+          _id: { $dateToString: { format: "%Y-%m", date: "$createdAt" } },
+          count: { $sum: 1 },
+        },
+      },
+    ])
+    .toArray();
+
+  const counts = new Map(rows.map((row) => [row._id, row.count]));
+  const series = [];
+
+  for (let index = 0; index < 6; index += 1) {
+    const date = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5 + index, 1)
+    );
+    series.push({
+      key: monthKey(date),
+      label: date.toLocaleDateString("en-GB", {
+        month: "short",
+        timeZone: "UTC",
+      }),
+      count: counts.get(monthKey(date)) || 0,
+    });
+  }
+
+  return series;
+};
+
+const aggregateStatusCounts = async (matchFilter = {}) => {
+  const rows = await donationRequests
+    .aggregate([
+      ...(Object.keys(matchFilter).length ? [{ $match: matchFilter }] : []),
+      { $group: { _id: "$status", count: { $sum: 1 } } },
+    ])
+    .toArray();
+  return statusCountsFromRows(rows);
+};
+
+// ---------- Contact and chatbot helpers ----------
+
+const getLocalChatReply = (rawMessage) => {
+  const message = rawMessage.toLowerCase();
+
+  if (/(eligib|who can|can i donate|age|weight|diabet|pregnan|tattoo|medicine)/.test(message)) {
+    return "In general, blood donors should be healthy adults (usually 18-65 years old), weigh at least 50 kg, and have safe hemoglobin levels. Some medicines, recent surgery, pregnancy, certain illnesses or recent tattoos may delay donation. A doctor or blood bank staff will do a quick screening before you donate.";
+  }
+
+  if (/(prepare|preparation|before|eat|food|drink|water|sleep)/.test(message)) {
+    return "Before donating: eat a healthy meal with iron-rich foods, drink plenty of water, get a good night's sleep, and avoid alcohol. Bring your photo ID and wear a shirt with sleeves that can roll up easily. Tell the staff about any medicines or health conditions.";
+  }
+
+  if (/(process|how long|pain|needle|how much|amount|procedure)/.test(message)) {
+    return "Donating blood is quick: registration and a mini health check come first, then the actual donation normally takes about 8-10 minutes and collects around 350-450 ml of blood. You will rest for 10-15 minutes afterwards with a snack and drink.";
+  }
+
+  if (/(after|aftercare|recover|dizzy|rest|exercise|work|next day)/.test(message)) {
+    return "After donating: rest for 10-15 minutes, have a snack and drink extra fluids for the rest of the day. Avoid heavy lifting, intense exercise, alcohol and smoking for 24 hours. Keep the bandage on for a few hours. If you feel very dizzy or unwell, sit or lie down and seek medical help.";
+  }
+
+  if (/(how often|interval|again|months|frequency)/.test(message)) {
+    return "The usual interval between whole blood donations is about 3 months for men and 4 months for women, but always follow your local blood bank's guidance and your own health.";
+  }
+
+  if (/(blood group|group|universal|o-|o negative|ab|rh)/.test(message)) {
+    return "O- is often called the universal red blood cell donor because O- blood can be given to many patients in emergencies. AB+ plasma is often called universal plasma. For transfusions, doctors match blood groups and also check compatibility carefully.";
+  }
+
+  if (/(emergency|urgent|bleeding|accident)/.test(message)) {
+    return "If someone is bleeding heavily or in immediate danger, call your local emergency service (999 in Bangladesh) right away. Blood banks and hospitals can guide urgent blood arrangements while medical care is started.";
+  }
+
+  if (/(benefit|why|good|save|healthy)/.test(message)) {
+    return "One blood donation can help save up to three lives. Donors also get a basic health check during screening. Regular donors should still keep a healthy diet and enough iron.";
+  }
+
+  return "I can help with basic blood donation questions such as donor eligibility, how to prepare, what happens during donation, aftercare, how often you can donate, and blood group basics. Could you tell me which of these you would like to know about?";
+};
+
+const CHAT_DISCLAIMER =
+  "This is general blood donation information, not medical advice. Please consult a healthcare professional for personal medical advice.";
+
+async function getChatReply(message) {
+  const apiKey = process.env.GEMINI_API_KEY;
+
+  if (!apiKey) {
+    return { reply: getLocalChatReply(message), source: "guide" };
+  }
+
+  const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+  const systemPrompt =
+    "You are the Life Drop blood donation assistant. Answer briefly and clearly using simple, beginner-friendly language about blood donation eligibility, preparation, the donation process, aftercare and general blood group facts. Do not diagnose or prescribe. Always remind the user to consult a healthcare professional for personal medical advice. Keep replies under 180 words.";
+
+  try {
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: "user", parts: [{ text: message }] }],
+          generationConfig: { temperature: 0.4, maxOutputTokens: 350 },
+        }),
+      }
+    );
+
+    if (!response.ok) {
+      throw new Error(`Gemini returned ${response.status}`);
+    }
+
+    const data = await response.json();
+    const reply = data?.candidates?.[0]?.content?.parts
+      ?.map((part) => part.text || "")
+      .join("")
+      .trim();
+
+    if (!reply) throw new Error("Gemini returned an empty reply");
+
+    return { reply, source: "ai" };
+  } catch (error) {
+    console.error("Chatbot AI request failed, using built-in guide:", error.message);
+    return { reply: getLocalChatReply(message), source: "guide" };
+  }
+}
+
+// ---------- Public routes ----------
 
 app.get("/", (req, res) => {
   res.json({ message: "Life Drop API is running", status: "ok" });
@@ -107,6 +483,778 @@ app.get("/api/health", (req, res) => {
   res.json({
     status: "ok",
     database: db ? "connected" : "not connected",
+  });
+});
+
+app.post("/api/contact", ensureDatabase, async (req, res) => {
+  const name = cleanText(req.body?.name);
+  const email = cleanText(req.body?.email);
+  const message = cleanText(req.body?.message);
+
+  if (!name || !email || !message) {
+    return res
+      .status(400)
+      .json({ message: "Name, email and message are required" });
+  }
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ message: "Please enter a valid email" });
+  }
+
+  if (message.length > 2000) {
+    return res
+      .status(400)
+      .json({ message: "Message must be 2000 characters or less" });
+  }
+
+  await contactMessages.insertOne({
+    name,
+    email,
+    message,
+    createdAt: new Date(),
+  });
+
+  res.status(201).json({ message: "Your message has been sent to the Life Drop team" });
+});
+
+app.post("/api/chatbot", async (req, res) => {
+  const message = cleanText(req.body?.message);
+
+  if (!message) {
+    return res.status(400).json({ message: "Please type a question first" });
+  }
+
+  if (message.length > 2000) {
+    return res
+      .status(400)
+      .json({ message: "Question must be 2000 characters or less" });
+  }
+
+  const { reply, source } = await getChatReply(message);
+  res.json({ reply, source, disclaimer: CHAT_DISCLAIMER });
+});
+
+// Public donation requests page only shows pending requests.
+app.get("/api/donation-requests", ensureDatabase, async (req, res) => {
+  const items = await donationRequests
+    .find({ status: "pending" })
+    .sort({ createdAt: -1 })
+    .limit(100)
+    .toArray();
+
+  res.json({ items: items.map(withId), total: items.length });
+});
+
+app.get("/api/donors/search", ensureDatabase, async (req, res) => {
+  const bloodGroup = cleanText(req.query.bloodGroup);
+  const district = cleanText(req.query.district);
+  const upazila = cleanText(req.query.upazila);
+
+  if (!bloodGroup && !district && !upazila) {
+    return res.json({ donors: [], total: 0 });
+  }
+
+  const query = { status: "active" };
+  if (bloodGroup) query.bloodGroup = bloodGroup;
+  if (district) query.district = district;
+  if (upazila) query.upazila = upazila;
+
+  const donors = await users
+    .find(query)
+    .sort({ createdAt: -1 })
+    .limit(100)
+    .toArray();
+
+  res.json({
+    donors: donors.map((user) => ({
+      id: user._id.toString(),
+      name: user.name || "",
+      image: user.image || "",
+      bloodGroup: user.bloodGroup || "",
+      district: user.district || "",
+      upazila: user.upazila || "",
+    })),
+    total: donors.length,
+  });
+});
+
+// ---------- Profile ----------
+
+app.get("/api/profile", verifyToken, loadAccount, (req, res) => {
+  res.json({ user: publicUser(req.account) });
+});
+
+app.patch("/api/profile", verifyToken, loadAccount, async (req, res) => {
+  const body = req.body || {};
+  const updates = {};
+
+  if ("name" in body) {
+    const name = cleanText(body.name);
+    if (!name) {
+      return res.status(400).json({ message: "Name is required" });
+    }
+    updates.name = name;
+  }
+
+  if ("image" in body) {
+    const image = cleanText(body.image);
+    if (image && !/^https?:\/\//i.test(image)) {
+      return res.status(400).json({ message: "Avatar must be a valid URL" });
+    }
+    updates.image = image;
+  }
+
+  if ("bloodGroup" in body) {
+    const bloodGroup = cleanText(body.bloodGroup);
+    if (!BLOOD_GROUPS.includes(bloodGroup)) {
+      return res.status(400).json({ message: "Please choose a valid blood group" });
+    }
+    updates.bloodGroup = bloodGroup;
+  }
+
+  if ("district" in body) {
+    const district = cleanText(body.district);
+    if (!district) {
+      return res.status(400).json({ message: "District is required" });
+    }
+    updates.district = district;
+  }
+
+  if ("upazila" in body) {
+    const upazila = cleanText(body.upazila);
+    if (!upazila) {
+      return res.status(400).json({ message: "Upazila is required" });
+    }
+    updates.upazila = upazila;
+  }
+
+  if (!Object.keys(updates).length) {
+    return res.status(400).json({ message: "No valid fields to update" });
+  }
+
+  updates.updatedAt = new Date();
+
+  const result = await users.findOneAndUpdate(
+    { _id: req.account._id },
+    { $set: updates },
+    { returnDocument: "after" }
+  );
+
+  res.json({
+    message: "Profile updated successfully",
+    user: publicUser(result),
+  });
+});
+
+// ---------- Uploads (ImgBB) ----------
+
+app.post("/api/uploads", async (req, res) => {
+  const apiKey = process.env.IMGBB_API_KEY;
+
+  if (!apiKey) {
+    return res.status(503).json({
+      message:
+        "Image uploads are not configured yet. Add IMGBB_API_KEY to life-drop-server/.env.",
+    });
+  }
+
+  const image = cleanText(req.body?.image);
+
+  if (!image) {
+    return res.status(400).json({ message: "Please choose an image first" });
+  }
+
+  // Accepts a data URL (data:image/png;base64,...) from the browser.
+  const match = image.match(/^data:image\/(png|jpe?g|webp|gif);base64,(.+)$/i);
+  if (!match) {
+    return res
+      .status(400)
+      .json({ message: "Please upload a PNG, JPG, WEBP or GIF image" });
+  }
+
+  try {
+    const form = new FormData();
+    form.append("image", match[2]);
+
+    const response = await fetch(
+      `https://api.imgbb.com/1/upload?key=${encodeURIComponent(apiKey)}`,
+      { method: "POST", body: form }
+    );
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok || !data?.data?.url) {
+      return res
+        .status(502)
+        .json({ message: data?.error?.message || "ImgBB upload failed" });
+    }
+
+    res.status(201).json({ url: data.data.url });
+  } catch (error) {
+    console.error("Image upload failed:", error.message);
+    res.status(502).json({ message: "Could not upload the image right now" });
+  }
+});
+
+// ---------- Donation requests (private) ----------
+
+app.post(
+  "/api/donation-requests",
+  verifyToken,
+  loadAccount,
+  async (req, res) => {
+    const { fields, error } = readDonationRequestFields(req.body);
+
+    if (error) {
+      return res.status(400).json({ message: error });
+    }
+
+    const now = new Date();
+    const document = {
+      ...fields,
+      requesterId: req.account._id.toString(),
+      requesterName: req.account.name || "",
+      requesterEmail: req.account.email || "",
+      status: "pending",
+      donorId: null,
+      donorName: null,
+      donorEmail: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const result = await donationRequests.insertOne(document);
+
+    res.status(201).json({
+      message: "Donation request created successfully",
+      request: withId({ ...document, _id: result.insertedId }),
+    });
+  }
+);
+
+app.get(
+  "/api/donation-requests/:id",
+  verifyToken,
+  loadAccount,
+  async (req, res) => {
+    const id = parseObjectId(req.params.id);
+
+    if (!id) {
+      return res.status(400).json({ message: "Invalid donation request id" });
+    }
+
+    const request = await donationRequests.findOne({ _id: id });
+
+    if (!request) {
+      return res.status(404).json({ message: "Donation request not found" });
+    }
+
+    res.json({ request: withId(request) });
+  }
+);
+
+app.patch(
+  "/api/donation-requests/:id",
+  verifyToken,
+  loadAccount,
+  async (req, res) => {
+    const id = parseObjectId(req.params.id);
+
+    if (!id) {
+      return res.status(400).json({ message: "Invalid donation request id" });
+    }
+
+    const request = await donationRequests.findOne({ _id: id });
+
+    if (!request) {
+      return res.status(404).json({ message: "Donation request not found" });
+    }
+
+    const isOwner = request.requesterId === req.account._id.toString();
+    const isAdmin = req.account.role === "admin";
+
+    if (!isOwner && !isAdmin) {
+      return res
+        .status(403)
+        .json({ message: "You can only edit your own donation requests" });
+    }
+
+    const { fields, error } = readDonationRequestFields(req.body);
+
+    if (error) {
+      return res.status(400).json({ message: error });
+    }
+
+    const result = await donationRequests.findOneAndUpdate(
+      { _id: id },
+      { $set: { ...fields, updatedAt: new Date() } },
+      { returnDocument: "after" }
+    );
+
+    res.json({
+      message: "Donation request updated successfully",
+      request: withId(result),
+    });
+  }
+);
+
+app.delete(
+  "/api/donation-requests/:id",
+  verifyToken,
+  loadAccount,
+  async (req, res) => {
+    const id = parseObjectId(req.params.id);
+
+    if (!id) {
+      return res.status(400).json({ message: "Invalid donation request id" });
+    }
+
+    const request = await donationRequests.findOne({ _id: id });
+
+    if (!request) {
+      return res.status(404).json({ message: "Donation request not found" });
+    }
+
+    const isOwner = request.requesterId === req.account._id.toString();
+    const isAdmin = req.account.role === "admin";
+
+    if (!isOwner && !isAdmin) {
+      return res
+        .status(403)
+        .json({ message: "You can only delete your own donation requests" });
+    }
+
+    await donationRequests.deleteOne({ _id: id });
+
+    res.json({ message: "Donation request deleted successfully" });
+  }
+);
+
+// A logged-in user confirms they will donate for a pending request.
+app.post(
+  "/api/donation-requests/:id/donate",
+  verifyToken,
+  loadAccount,
+  async (req, res) => {
+    const id = parseObjectId(req.params.id);
+
+    if (!id) {
+      return res.status(400).json({ message: "Invalid donation request id" });
+    }
+
+    const request = await donationRequests.findOne({ _id: id });
+
+    if (!request) {
+      return res.status(404).json({ message: "Donation request not found" });
+    }
+
+    if (request.status !== "pending") {
+      return res.status(400).json({
+        message: "This request is no longer open for new donors",
+      });
+    }
+
+    const result = await donationRequests.findOneAndUpdate(
+      { _id: id, status: "pending" },
+      {
+        $set: {
+          status: "inprogress",
+          donorId: req.account._id.toString(),
+          donorName: req.account.name || "",
+          donorEmail: req.account.email || "",
+          updatedAt: new Date(),
+        },
+      },
+      { returnDocument: "after" }
+    );
+
+    if (!result) {
+      return res
+        .status(400)
+        .json({ message: "Someone else just responded to this request" });
+    }
+
+    res.json({
+      message: "Thank you! The request is now in progress.",
+      request: withId(result),
+    });
+  }
+);
+
+// Donors can mark their in-progress request as done/canceled. Admins and
+// volunteers can update statuses on any request.
+app.patch(
+  "/api/donation-requests/:id/status",
+  verifyToken,
+  loadAccount,
+  async (req, res) => {
+    const id = parseObjectId(req.params.id);
+    const status = cleanText(req.body?.status);
+
+    if (!id) {
+      return res.status(400).json({ message: "Invalid donation request id" });
+    }
+
+    if (!REQUEST_STATUSES.includes(status)) {
+      return res.status(400).json({ message: "Invalid donation status" });
+    }
+
+    const request = await donationRequests.findOne({ _id: id });
+
+    if (!request) {
+      return res.status(404).json({ message: "Donation request not found" });
+    }
+
+    const role = req.account.role;
+    const isOwner = request.requesterId === req.account._id.toString();
+
+    if (role === "donor") {
+      if (!isOwner) {
+        return res
+          .status(403)
+          .json({ message: "You can only update your own donation requests" });
+      }
+
+      if (request.status !== "inprogress") {
+        return res.status(400).json({
+          message: "Only in-progress requests can be marked done or canceled",
+        });
+      }
+
+      if (!["done", "canceled"].includes(status)) {
+        return res.status(400).json({
+          message: "Donors can only mark a request as done or canceled",
+        });
+      }
+    } else if (!["volunteer", "admin"].includes(role)) {
+      return res
+        .status(403)
+        .json({ message: "You do not have permission to do that" });
+    }
+
+    const updates = { status, updatedAt: new Date() };
+
+    if (status === "pending") {
+      updates.donorId = null;
+      updates.donorName = null;
+      updates.donorEmail = null;
+    }
+
+    const result = await donationRequests.findOneAndUpdate(
+      { _id: id },
+      { $set: updates },
+      { returnDocument: "after" }
+    );
+
+    res.json({
+      message: "Donation status updated successfully",
+      request: withId(result),
+    });
+  }
+);
+
+// Donor's own requests with status filter and pagination.
+app.get(
+  "/api/my-donation-requests",
+  verifyToken,
+  loadAccount,
+  async (req, res) => {
+    const requesterId = req.account._id.toString();
+    const status = cleanText(req.query.status);
+    const { page, limit, skip } = parsePagination(req.query, 10, 50);
+    const query = { requesterId };
+
+    if (status && status !== "All") {
+      if (!REQUEST_STATUSES.includes(status)) {
+        return res.status(400).json({ message: "Invalid donation status" });
+      }
+      query.status = status;
+    }
+
+    const [items, total] = await Promise.all([
+      donationRequests
+        .find(query)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+      donationRequests.countDocuments(query),
+    ]);
+
+    res.json({
+      items: items.map(withId),
+      total,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    });
+  }
+);
+
+// Admin and volunteer list of all donation requests.
+app.get(
+  "/api/all-donation-requests",
+  verifyToken,
+  loadAccount,
+  requireRole("admin", "volunteer"),
+  async (req, res) => {
+    const status = cleanText(req.query.status);
+    const { page, limit, skip } = parsePagination(req.query, 10, 50);
+    const query = {};
+
+    if (status && status !== "All") {
+      if (!REQUEST_STATUSES.includes(status)) {
+        return res.status(400).json({ message: "Invalid donation status" });
+      }
+      query.status = status;
+    }
+
+    const [items, total] = await Promise.all([
+      donationRequests
+        .find(query)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+      donationRequests.countDocuments(query),
+    ]);
+
+    res.json({
+      items: items.map(withId),
+      total,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    });
+  }
+);
+
+// ---------- Dashboard overview ----------
+
+app.get(
+  "/api/dashboard/overview",
+  verifyToken,
+  loadAccount,
+  async (req, res) => {
+    const role = req.account.role || "donor";
+
+    if (role === "admin" || role === "volunteer") {
+      const [totalUsers, totalRequests, fundingRows, statusCounts, daily, monthly, recentRequests] =
+        await Promise.all([
+          users.countDocuments({}),
+          donationRequests.countDocuments({}),
+          funds
+            .aggregate([{ $group: { _id: null, total: { $sum: "$amount" } } }])
+            .toArray(),
+          aggregateStatusCounts(),
+          aggregateDailyCounts(),
+          aggregateMonthlyCounts(),
+          donationRequests
+            .find({})
+            .sort({ createdAt: -1 })
+            .limit(4)
+            .toArray(),
+        ]);
+
+      return res.json({
+        role,
+        totalUsers,
+        totalFunding: fundingRows[0]?.total || 0,
+        totalRequests,
+        statusCounts,
+        daily,
+        monthly,
+        recentRequests: recentRequests.map(withId),
+      });
+    }
+
+    const requesterId = req.account._id.toString();
+    const matchFilter = { requesterId };
+
+    const [totalRequests, statusCounts, daily, monthly, recentRequests] =
+      await Promise.all([
+        donationRequests.countDocuments(matchFilter),
+        aggregateStatusCounts(matchFilter),
+        aggregateDailyCounts(matchFilter),
+        aggregateMonthlyCounts(matchFilter),
+        donationRequests
+          .find(matchFilter)
+          .sort({ createdAt: -1 })
+          .limit(3)
+          .toArray(),
+      ]);
+
+    res.json({
+      role: "donor",
+      totalRequests,
+      statusCounts,
+      daily,
+      monthly,
+      recentRequests: recentRequests.map(withId),
+    });
+  }
+);
+
+// ---------- Admin user management ----------
+
+app.get(
+  "/api/admin/users",
+  verifyToken,
+  loadAccount,
+  requireRole("admin"),
+  async (req, res) => {
+    const status = cleanText(req.query.status);
+    const search = cleanText(req.query.search);
+    const { page, limit, skip } = parsePagination(req.query, 10, 50);
+    const query = {};
+
+    if (status && status !== "All") {
+      if (!USER_STATUSES.includes(status)) {
+        return res.status(400).json({ message: "Invalid user status" });
+      }
+      query.status = status;
+    }
+
+    if (search) {
+      const pattern = new RegExp(escapeRegex(search), "i");
+      query.$or = [{ name: pattern }, { email: pattern }];
+    }
+
+    const [items, total] = await Promise.all([
+      users.find(query).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray(),
+      users.countDocuments(query),
+    ]);
+
+    res.json({
+      users: items.map(publicUser),
+      total,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    });
+  }
+);
+
+app.patch(
+  "/api/admin/users/:id/status",
+  verifyToken,
+  loadAccount,
+  requireRole("admin"),
+  async (req, res) => {
+    const id = parseObjectId(req.params.id);
+    const status = cleanText(req.body?.status);
+
+    if (!id) {
+      return res.status(400).json({ message: "Invalid user id" });
+    }
+
+    if (!USER_STATUSES.includes(status)) {
+      return res.status(400).json({ message: "Invalid user status" });
+    }
+
+    if (id.equals(req.account._id) && status === "blocked") {
+      return res
+        .status(400)
+        .json({ message: "You cannot block your own admin account" });
+    }
+
+    const result = await users.findOneAndUpdate(
+      { _id: id },
+      { $set: { status, updatedAt: new Date() } },
+      { returnDocument: "after" }
+    );
+
+    if (!result) {
+      return res.status(404).json({ message: "User not found" });
+    }
+
+    res.json({
+      message: status === "blocked" ? "User blocked" : "User unblocked",
+      user: publicUser(result),
+    });
+  }
+);
+
+app.patch(
+  "/api/admin/users/:id/role",
+  verifyToken,
+  loadAccount,
+  requireRole("admin"),
+  async (req, res) => {
+    const id = parseObjectId(req.params.id);
+    const role = cleanText(req.body?.role);
+
+    if (!id) {
+      return res.status(400).json({ message: "Invalid user id" });
+    }
+
+    if (!USER_ROLES.includes(role)) {
+      return res.status(400).json({ message: "Invalid user role" });
+    }
+
+    if (id.equals(req.account._id)) {
+      return res
+        .status(400)
+        .json({ message: "You cannot change your own role" });
+    }
+
+    const result = await users.findOneAndUpdate(
+      { _id: id },
+      { $set: { role, updatedAt: new Date() } },
+      { returnDocument: "after" }
+    );
+
+    if (!result) {
+      return res.status(404).json({ message: "User not found" });
+    }
+
+    res.json({
+      message: `User role updated to ${role}`,
+      user: publicUser(result),
+    });
+  }
+);
+
+// ---------- Funding ----------
+
+app.get("/api/funds", verifyToken, loadAccount, async (req, res) => {
+  const items = await funds.find({}).sort({ date: -1 }).limit(200).toArray();
+  const total = items.reduce((sum, item) => sum + Number(item.amount || 0), 0);
+
+  res.json({
+    funds: items.map(withId),
+    total,
+  });
+});
+
+app.post("/api/funds", verifyToken, loadAccount, async (req, res) => {
+  const amount = Number(req.body?.amount);
+
+  if (!Number.isFinite(amount) || amount < 1) {
+    return res
+      .status(400)
+      .json({ message: "Please enter a valid funding amount of at least 1" });
+  }
+
+  if (amount > 10000000) {
+    return res.status(400).json({ message: "Funding amount is too large" });
+  }
+
+  const roundedAmount = Math.round(amount * 100) / 100;
+  const document = {
+    userId: req.account._id.toString(),
+    userName: req.account.name || "",
+    userEmail: req.account.email || "",
+    amount: roundedAmount,
+    date: new Date(),
+    paymentMethod: process.env.PAYMENT_GATEWAY || "manual",
+    status: "completed",
+  };
+
+  const result = await funds.insertOne(document);
+
+  res.status(201).json({
+    message: "Thank you for supporting Life Drop!",
+    fund: withId({ ...document, _id: result.insertedId }),
   });
 });
 
