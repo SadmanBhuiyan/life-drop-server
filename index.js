@@ -37,6 +37,12 @@ const allowedOrigins = new Set([
 const isAllowedOrigin = (origin) => {
   if (!origin) return true;
   if (allowedOrigins.has(stripTrailingSlash(origin))) return true;
+  if (
+    process.env.NODE_ENV !== "production" &&
+    /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)
+  ) {
+    return true;
+  }
   return /^https:\/\/life-drop[a-z0-9-]*\.vercel\.app$/i.test(origin);
 };
 
