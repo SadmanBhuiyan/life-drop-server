@@ -96,7 +96,6 @@ Node.js built-ins used: `node:crypto` for payment transaction ids.
 | `GEMINI_MODEL` | No | Gemini model name (defaults to `gemini-2.5-flash`) |
 | `PAYMENT_GATEWAY` | No | `stripe`, `sslcommerz` or empty/`manual` for direct funding records |
 | `STRIPE_SECRET_KEY` | For Stripe | Stripe secret key used by checkout and verification |
-| `STRIPE_WEBHOOK_SECRET` | Reserved | Placeholder for a future Stripe webhook handler |
 | `SSLCOMMERZ_STORE_ID` | For SSLCommerz | SSLCommerz store id |
 | `SSLCOMMERZ_STORE_PASSWORD` | For SSLCommerz | SSLCommerz store password |
 | `SSLCOMMERZ_IS_LIVE` | No | `true` for live SSLCommerz, `false` (default) for sandbox |
