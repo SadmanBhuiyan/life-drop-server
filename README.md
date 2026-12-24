@@ -7,7 +7,7 @@ Express and MongoDB API for **Life Drop**, a blood donation platform that connec
 - **Name:** Life Drop Server
 - **Purpose:** Provide the REST API for the Life Drop client: JWT-protected MongoDB operations for donation requests, profiles, users, funding, donor search, contact messages and the blood donation chatbot.
 - **Live URL:** https://life-drop-server-phi.vercel.app
-- **Client repository:** `../life-drop-client`
+- **Client repository:** [`../life-drop-client`](https://github.com/SadmanBhuiyan/life-drop-client)
 - **Stack:** Node.js, Express, MongoDB, Better Auth JWKS + JWT verification, ImgBB, Google Gemini, Stripe
 
 ## Features
