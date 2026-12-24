@@ -763,9 +763,19 @@ async function getChatReply(message) {
     return { reply: getLocalChatReply(message, snapshot), source: "guide" };
   }
 
-  const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+  const model = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
   const systemPrompt =
-    `You are the Life Drop assistant for both general blood donation questions and questions about the Life Drop website itself (registering, logging in, creating donation requests, donating to a request, searching donors, funding, profile, dashboard roles and live aggregate website counts). Answer briefly and clearly using simple, beginner-friendly language. Do not diagnose or prescribe. Always remind the user to consult a healthcare professional for personal medical advice. Keep replies under 180 words.${buildSiteContext(snapshot)}`;
+    `You are the Life Drop assistant for both general blood donation questions and questions about the Life Drop website itself. Answer briefly and clearly using simple, beginner-friendly language. Do not diagnose or prescribe. Always remind the user to consult a healthcare professional for personal medical advice. Keep replies under 180 words.
+
+Website help facts:
+- Register at /register, Login at /login.
+- Donation Requests page: /donation-requests (shows pending requests only; View opens the private details page and Donate confirms a request, changing it from pending to inprogress).
+- Search Donors page: /donors (choose blood group, district and upazila, then press Search donors; no default donor list).
+- Funding page: /funding (press Give fund, enter amount in BDT; shows funding history).
+- Donor dashboard: /dashboard (overview), /dashboard/my-donation-requests, /dashboard/create-donation-request, /dashboard/profile.
+- Admin/volunteer: /dashboard/all-blood-donation-request; admin also has /dashboard/all-users.
+- Donors can create requests, donate and manage their own requests. Volunteers can view/filter all requests and update status only. Admins can manage all users (block/unblock and promote donor → volunteer → admin) and all requests.
+Use the live website data below only when the user asks about website counts, statistics or current activity; do not add unrelated counts to other answers.${buildSiteContext(snapshot)}`;
 
   try {
     const response = await fetch(
@@ -782,7 +792,10 @@ async function getChatReply(message) {
     );
 
     if (!response.ok) {
-      throw new Error(`Gemini returned ${response.status}`);
+      const errorBody = await response.json().catch(() => ({}));
+      throw new Error(
+        `Gemini returned ${response.status}: ${errorBody?.error?.message || "unknown error"}`
+      );
     }
 
     const data = await response.json();

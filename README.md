@@ -93,7 +93,7 @@ Node.js built-ins used: `node:crypto` for payment transaction ids.
 | `MONGODB_URI` | Yes | MongoDB connection string (same database as the client, database name `life_drop`) |
 | `IMGBB_API_KEY` | For uploads | ImgBB API key used by `POST /api/uploads` |
 | `GEMINI_API_KEY` | No | Google Gemini API key for AI chatbot replies; without it a built-in guide answers |
-| `GEMINI_MODEL` | No | Gemini model name (defaults to `gemini-2.5-flash`) |
+| `GEMINI_MODEL` | No | Gemini model name (defaults to `gemini-3.5-flash-lite`) |
 | `PAYMENT_GATEWAY` | No | `stripe`, `sslcommerz` or empty/`manual` for direct funding records |
 | `STRIPE_SECRET_KEY` | For Stripe | Stripe secret key used by checkout and verification |
 | `SSLCOMMERZ_STORE_ID` | For SSLCommerz | SSLCommerz store id |
