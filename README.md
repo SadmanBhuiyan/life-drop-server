@@ -8,11 +8,11 @@ Express and MongoDB API for **Life Drop**, a blood donation platform that connec
 - **Purpose:** Provide the REST API for the Life Drop client: JWT-protected MongoDB operations for donation requests, profiles, users, funding, donor search, contact messages and the blood donation chatbot.
 - **Live URL:** `To be added after deployment` (for example `https://life-drop-server.vercel.app`)
 - **Client repository:** `../life-drop-client`
-- **Stack:** Node.js, Express, MongoDB, Better Auth JWKS + JWT verification, ImgBB, Google Gemini (optional), Stripe / SSLCommerz (optional)
+- **Stack:** Node.js, Express, MongoDB, Better Auth JWKS + JWT verification, ImgBB, Google Gemini, Stripe
 
 ## Features
 
-- Express server with CORS, JSON/form parsing and `dotenv/config`.
+- Express server with CORS, JSON parsing and `dotenv/config`.
 - MongoDB connection with indexes and safe startup when `MONGODB_URI` is not filled in yet.
 - JWT verification with `jose` against Better Auth's remote JWKS endpoint (`${CLIENT_URL}/api/auth/jwks`).
 - Role-based authorization for `donor`, `volunteer` and `admin`, with fresh role/status loaded from MongoDB on every private request.
@@ -22,11 +22,10 @@ Express and MongoDB API for **Life Drop**, a blood donation platform that connec
 - Admin user management: active/blocked filter, search, role filter, block/unblock, make volunteer, make admin.
 - Public donor search by blood group, district and upazila (only active users, no default listing).
 - Profile API with read-only email protection.
-- Funding API with manual fallback, optional Stripe Checkout and optional SSLCommerz checkout/callback validation.
+- Funding API with Stripe Checkout and a manual fallback.
 - ImgBB avatar upload endpoint.
-- Contact form storage and an AI blood donation chatbot (Google Gemini when `GEMINI_API_KEY` is set, built-in guide fallback otherwise). The chatbot also receives public-safe live website counts (open requests, active donors, total funding, pending blood groups/districts) so it can answer questions about the website without exposing private user data.
+- Contact form storage and an AI blood donation chatbot (Google Gemini) that also receives public-safe live website counts (open requests, active donors, total funding, pending blood groups/districts) without exposing private user data.
 - Rate limiting for public contact, chatbot and upload endpoints.
-- Configurable CORS origins and Vercel preview URL support.
 - JSON 404 and error handlers, plus graceful MongoDB shutdown in local mode.
 - Vercel-ready export guarded by `if (!process.env.VERCEL)`.
 
@@ -39,8 +38,6 @@ Express and MongoDB API for **Life Drop**, a blood donation platform that connec
 | `dotenv` | Loads environment variables from `.env` |
 | `mongodb` | Official MongoDB driver |
 | `jose` | Verifies Better Auth JWTs using the remote JWKS endpoint |
-
-Node.js built-ins used: `node:crypto` for payment transaction ids.
 
 ## Getting Started
 
@@ -86,19 +83,12 @@ Node.js built-ins used: `node:crypto` for payment transaction ids.
 | Variable | Required | Description |
 | --- | --- | --- |
 | `PORT` | No | Local server port (defaults to `8000`) |
-| `CLIENT_URL` | Yes | Deployed client origin used for CORS and JWKS (`https://your-client.vercel.app`) |
-| `BETTER_AUTH_URL` | Yes | Better Auth client URL (fallback for `CLIENT_URL`) |
-| `SERVER_URL` | Yes for SSLCommerz | Public URL of this server; SSLCommerz posts callbacks to `${SERVER_URL}/api/payments/sslcommerz/...` |
-| `ALLOWED_ORIGINS` | No | Comma-separated extra CORS origins |
-| `MONGODB_URI` | Yes | MongoDB connection string (same database as the client, database name `life_drop`) |
+| `CLIENT_URL` | Yes | Deployed client origin used for CORS, JWKS and Stripe redirects |
+| `MONGODB_URI` | Yes | MongoDB connection string (database name `life_drop`) |
 | `IMGBB_API_KEY` | For uploads | ImgBB API key used by `POST /api/uploads` |
-| `GEMINI_API_KEY` | No | Google Gemini API key for AI chatbot replies; without it a built-in guide answers |
-| `GEMINI_MODEL` | No | Gemini model name (defaults to `gemini-3.5-flash-lite`) |
-| `PAYMENT_GATEWAY` | No | `stripe`, `sslcommerz` or empty/`manual` for direct funding records |
+| `GEMINI_API_KEY` | For AI chatbot | Google Gemini API key for chatbot replies |
+| `PAYMENT_GATEWAY` | No | `stripe` for online payments, or blank/`manual` for direct funding records |
 | `STRIPE_SECRET_KEY` | For Stripe | Stripe secret key used by checkout and verification |
-| `SSLCOMMERZ_STORE_ID` | For SSLCommerz | SSLCommerz store id |
-| `SSLCOMMERZ_STORE_PASSWORD` | For SSLCommerz | SSLCommerz store password |
-| `SSLCOMMERZ_IS_LIVE` | No | `true` for live SSLCommerz, `false` (default) for sandbox |
 
 ## Authentication and Roles
 
@@ -134,11 +124,8 @@ New accounts start as `active` donors. To create the first admin, edit a user's 
 | `GET` | `/api/donation-requests` | Pending donation requests only |
 | `GET` | `/api/donors/search` | Active donor search by `bloodGroup`, `district`, `upazila` |
 | `POST` | `/api/contact` | Save a contact message (rate limited) |
-| `POST` | `/api/chatbot` | Ask the blood donation chatbot (rate limited) |
+| `POST` | `/api/chatbot` | Ask the blood donation / website chatbot (rate limited) |
 | `POST` | `/api/uploads` | Upload an image to ImgBB (rate limited) |
-| `POST` | `/api/payments/sslcommerz/success` | SSLCommerz success callback (validates and records funding) |
-| `POST` | `/api/payments/sslcommerz/fail` | SSLCommerz failure callback |
-| `POST` | `/api/payments/sslcommerz/cancel` | SSLCommerz cancel callback |
 
 ### Private (`Authorization: Bearer <token>`)
 
@@ -160,14 +147,13 @@ New accounts start as `active` donors. To create the first admin, edit a user's 
 | `PATCH` | `/api/admin/users/:id/role` | Admin | Change role (`donor`, `volunteer`, `admin`) |
 | `GET` | `/api/funds` | Any active user | Funding history and total funds |
 | `POST` | `/api/funds` | Any active user | Record a manual funding contribution |
-| `POST` | `/api/payments/checkout` | Any active user | Start Stripe/SSLCommerz checkout when configured; otherwise returns manual mode |
+| `POST` | `/api/payments/checkout` | Any active user | Start Stripe Checkout when configured; otherwise returns manual mode |
 | `GET` | `/api/payments/verify?session_id=...` | Any active user | Verify and record a completed Stripe Checkout session |
 
 ## Payment Flow
 
-- **No gateway configured:** `POST /api/funds` records the contribution directly, and the funding page shows a manual funding flow.
+- **Manual mode:** leave `PAYMENT_GATEWAY` blank. `POST /api/funds` records the contribution directly and the funding page shows a manual funding flow.
 - **Stripe:** set `PAYMENT_GATEWAY=stripe` and `STRIPE_SECRET_KEY`. Checkout creates a Stripe Checkout Session and redirects back to `/funding?payment=success&session_id=...`; the client calls `/api/payments/verify`, which checks the session is paid and belongs to the logged-in user before recording it once.
-- **SSLCommerz:** set `PAYMENT_GATEWAY=sslcommerz`, `SSLCOMMERZ_STORE_ID`, `SSLCOMMERZ_STORE_PASSWORD`, `SSLCOMMERZ_IS_LIVE` and `SERVER_URL`. A pending payment record is created, SSLCommerz redirects back to this server's callback, the server validates the payment with SSLCommerz and then records the funding and redirects to `/funding?payment=success`.
 
 Payment records are duplicate-safe using a unique `paymentReference`.
 
@@ -176,12 +162,11 @@ Payment records are duplicate-safe using a unique `paymentReference`.
 - Contact form: 10 requests per 10 minutes per IP.
 - Chatbot: 20 requests per minute per IP.
 - Image uploads: 20 requests per 10 minutes per IP.
-- CORS allows `CLIENT_URL`, local development origins, extra `ALLOWED_ORIGINS`, and Life Drop Vercel preview URLs.
+- CORS allows `CLIENT_URL`, local development origins and Life Drop Vercel preview URLs.
 
 ## Deployment Notes
 
 - `vercel.json` routes all requests to `index.js` using `@vercel/node`.
-- Set `MONGODB_URI`, `CLIENT_URL`, `BETTER_AUTH_URL`, `SERVER_URL` and any optional feature keys in Vercel project settings.
+- Set `MONGODB_URI`, `CLIENT_URL` and the optional feature keys you use in Vercel project settings.
 - Make sure `CLIENT_URL` is exactly the deployed client origin without a trailing slash.
-- For SSLCommerz, `SERVER_URL` must be the public HTTPS URL of this server so callbacks can reach it.
 - Never commit `.env`, keys or credentials; they are ignored by `.gitignore`.

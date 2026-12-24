@@ -1,7 +1,6 @@
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
-import { randomUUID } from "node:crypto";
 import { MongoClient, ObjectId } from "mongodb";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 
@@ -15,23 +14,15 @@ app.set("trust proxy", 1);
 // CORS origins and the JWKS URL always have the same shape.
 const stripTrailingSlash = (value) => String(value || "").replace(/\/+$/, "");
 const clientUrl = stripTrailingSlash(
-  process.env.CLIENT_URL ||
-    process.env.BETTER_AUTH_URL ||
-    "http://localhost:3000"
+  process.env.CLIENT_URL || "http://localhost:3000"
 );
 
-// CLIENT_URL is the main deployed client. Extra comma-separated origins can
-// be added with ALLOWED_ORIGINS, and Life Drop Vercel preview URLs are allowed.
-const extraOrigins = String(process.env.ALLOWED_ORIGINS || "")
-  .split(",")
-  .map((origin) => stripTrailingSlash(origin.trim()))
-  .filter(Boolean);
-
+// CLIENT_URL is the main deployed client. Local dev origins and Life Drop
+// Vercel preview URLs are allowed too.
 const allowedOrigins = new Set([
   clientUrl,
   "http://localhost:3000",
   "http://127.0.0.1:3000",
-  ...extraOrigins,
 ]);
 
 const isAllowedOrigin = (origin) => {
@@ -56,8 +47,6 @@ app.use(
   })
 );
 app.use(express.json({ limit: "10mb" }));
-// SSLCommerz sends its callback fields as application/x-www-form-urlencoded.
-app.use(express.urlencoded({ extended: true }));
 
 // ---------- Simple in-memory rate limiting ----------
 
@@ -125,7 +114,6 @@ let users = null;
 let donationRequests = null;
 let funds = null;
 let contactMessages = null;
-let payments = null;
 
 export async function connectToMongoDB() {
   if (!client) {
@@ -142,7 +130,6 @@ export async function connectToMongoDB() {
     donationRequests = db.collection("donationRequests");
     funds = db.collection("funds");
     contactMessages = db.collection("contactMessages");
-    payments = db.collection("payments");
 
     await Promise.all([
       donationRequests
@@ -157,9 +144,6 @@ export async function connectToMongoDB() {
           { paymentReference: 1 },
           { unique: true, partialFilterExpression: { paymentReference: { $type: "string" } } }
         )
-        .catch(() => {}),
-      payments
-        .createIndex({ tranId: 1 }, { unique: true, sparse: true })
         .catch(() => {}),
       users
         .createIndex({ bloodGroup: 1, district: 1, upazila: 1 })
@@ -763,7 +747,7 @@ async function getChatReply(message) {
     return { reply: getLocalChatReply(message, snapshot), source: "guide" };
   }
 
-  const model = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+  const model = "gemini-3.5-flash-lite";
   const systemPrompt =
     `You are the Life Drop assistant for both general blood donation questions and questions about the Life Drop website itself. Answer briefly and clearly using simple, beginner-friendly language. Do not diagnose or prescribe. Always remind the user to consult a healthcare professional for personal medical advice. Keep replies under 180 words.
 
@@ -831,13 +815,8 @@ const readFundingAmount = (value) => {
   return { amount: Math.round(amount * 100) / 100 };
 };
 
-const sslcommerzBaseUrl = () =>
-  String(process.env.SSLCOMMERZ_IS_LIVE).toLowerCase() === "true"
-    ? "https://securepay.sslcommerz.com"
-    : "https://sandbox.sslcommerz.com";
-
-// Saves one funding record. A payment reference (Stripe session id or
-// SSLCommerz transaction id) makes this safe to call twice for the same payment.
+// Saves one funding record. A payment reference (Stripe session id) makes this
+// safe to call twice for the same payment.
 const recordFunding = async ({
   account,
   amount,
@@ -925,97 +904,6 @@ async function createStripeCheckout(account, amount) {
   } catch (error) {
     console.error("Stripe checkout failed:", error.message);
     return { status: 502, message: "Could not reach Stripe right now" };
-  }
-}
-
-async function createSslcommerzCheckout(account, amount) {
-  const storeId = cleanText(process.env.SSLCOMMERZ_STORE_ID);
-  const storePassword = cleanText(process.env.SSLCOMMERZ_STORE_PASSWORD);
-
-  if (!storeId || !storePassword) {
-    return {
-      status: 503,
-      message:
-        "SSLCommerz is not configured yet. Add SSLCOMMERZ_STORE_ID and SSLCOMMERZ_STORE_PASSWORD to life-drop-server/.env.",
-    };
-  }
-
-  const serverUrl = stripTrailingSlash(
-    process.env.SERVER_URL || `http://localhost:${port}`
-  );
-  const tranId = `LD-${Date.now()}-${randomUUID().slice(0, 8)}`;
-
-  await payments.insertOne({
-    tranId,
-    userId: account._id.toString(),
-    userName: account.name || "",
-    userEmail: account.email || "",
-    amount,
-    gateway: "sslcommerz",
-    status: "pending",
-    createdAt: new Date(),
-  });
-
-  const body = new URLSearchParams({
-    store_id: storeId,
-    store_passwd: storePassword,
-    total_amount: String(amount),
-    currency: "BDT",
-    tran_id: tranId,
-    success_url: `${serverUrl}/api/payments/sslcommerz/success`,
-    fail_url: `${serverUrl}/api/payments/sslcommerz/fail`,
-    cancel_url: `${serverUrl}/api/payments/sslcommerz/cancel`,
-    cus_name: account.name || "Life Drop Donor",
-    cus_email: account.email || "donor@lifedrop.test",
-    cus_add1: "Dhaka",
-    cus_city: "Dhaka",
-    cus_country: "Bangladesh",
-    cus_phone: "01700000000",
-    product_name: "Life Drop Funding",
-    product_category: "Donation",
-    product_profile: "non-physical-goods",
-    shipping_method: "NO",
-    num_of_item: "1",
-  });
-
-  try {
-    const response = await fetch(
-      `${sslcommerzBaseUrl()}/gwprocess/v4/api.php`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body,
-      }
-    );
-    const data = await response.json().catch(() => ({}));
-
-    if (!response.ok || !data?.GatewayPageURL) {
-      await payments
-        .updateOne(
-          { tranId },
-          { $set: { status: "failed", updatedAt: new Date() } }
-        )
-        .catch(() => {});
-      return {
-        status: 502,
-        message:
-          data?.failedreason || data?.status || "Could not start SSLCommerz checkout",
-      };
-    }
-
-    return {
-      status: 200,
-      data: { gateway: "sslcommerz", url: data.GatewayPageURL, tranId },
-    };
-  } catch (error) {
-    console.error("SSLCommerz checkout failed:", error.message);
-    await payments
-      .updateOne(
-        { tranId },
-        { $set: { status: "failed", updatedAt: new Date() } }
-      )
-      .catch(() => {});
-    return { status: 502, message: "Could not reach SSLCommerz right now" };
   }
 }
 
@@ -1864,8 +1752,8 @@ app.post("/api/funds", verifyToken, loadAccount, async (req, res) => {
   });
 });
 
-// Starts an online payment when Stripe or SSLCommerz is configured. Without a
-// gateway, the client falls back to the manual funding endpoint above.
+// Starts a Stripe Checkout session when configured. Without Stripe, the client
+// falls back to the manual funding endpoint above.
 app.post(
   "/api/payments/checkout",
   verifyToken,
@@ -1887,17 +1775,9 @@ app.post(
       return res.json(result.data);
     }
 
-    if (gateway === "sslcommerz") {
-      const result = await createSslcommerzCheckout(req.account, amount);
-      if (result.status !== 200) {
-        return res.status(result.status).json({ message: result.message });
-      }
-      return res.json(result.data);
-    }
-
     if (gateway && gateway !== "manual") {
       return res.status(500).json({
-        message: "Unsupported PAYMENT_GATEWAY. Use stripe or sslcommerz.",
+        message: "Unsupported PAYMENT_GATEWAY. Use stripe or leave it blank for manual funding.",
       });
     }
 
@@ -1987,115 +1867,6 @@ app.get(
     }
   }
 );
-
-// SSLCommerz posts the payment result to these URLs and expects a redirect
-// back to the client funding page.
-app.post("/api/payments/sslcommerz/success", async (req, res) => {
-  const redirect = (payment) =>
-    res.redirect(`${clientUrl}/funding?payment=${payment}`);
-
-  if (!db || !payments) return redirect("fail");
-
-  const tranId = cleanText(req.body?.tran_id);
-  const valId = cleanText(req.body?.val_id);
-  const status = cleanText(req.body?.status);
-
-  if (!tranId || !valId) return redirect("fail");
-
-  try {
-    const payment = await payments.findOne({
-      tranId,
-      gateway: "sslcommerz",
-    });
-
-    if (!payment) return redirect("fail");
-    if (payment.status === "completed") return redirect("success");
-
-    if (!["VALID", "VALIDATED"].includes(status)) {
-      await payments.updateOne(
-        { tranId },
-        { $set: { status: "failed", updatedAt: new Date() } }
-      );
-      return redirect("fail");
-    }
-
-    const storeId = cleanText(process.env.SSLCOMMERZ_STORE_ID);
-    const storePassword = cleanText(process.env.SSLCOMMERZ_STORE_PASSWORD);
-
-    if (!storeId || !storePassword) return redirect("fail");
-
-    const validationUrl = `${sslcommerzBaseUrl()}/validator/api/validationserverAPI.php?val_id=${encodeURIComponent(valId)}&store_id=${encodeURIComponent(storeId)}&store_passwd=${encodeURIComponent(storePassword)}&format=json`;
-    const response = await fetch(validationUrl);
-    const validation = await response.json().catch(() => ({}));
-
-    if (!response.ok || !["VALID", "VALIDATED"].includes(validation.status)) {
-      return redirect("fail");
-    }
-
-    if (
-      String(validation.tran_id) !== tranId ||
-      Number(validation.amount) < Number(payment.amount)
-    ) {
-      return redirect("fail");
-    }
-
-    const updated = await payments.findOneAndUpdate(
-      { tranId, status: "pending" },
-      {
-        $set: {
-          status: "completed",
-          valId,
-          validatedAt: new Date(),
-          updatedAt: new Date(),
-        },
-      },
-      { returnDocument: "after" }
-    );
-
-    if (!updated) {
-      const existing = await payments.findOne({ tranId });
-      return redirect(existing?.status === "completed" ? "success" : "fail");
-    }
-
-    const account = await users.findOne({
-      _id: parseObjectId(payment.userId),
-    });
-
-    if (!account) return redirect("fail");
-
-    await recordFunding({
-      account,
-      amount: payment.amount,
-      gateway: "sslcommerz",
-      reference: tranId,
-      extra: { sslcommerzValId: valId },
-    });
-
-    return redirect("success");
-  } catch (error) {
-    console.error("SSLCommerz success callback failed:", error.message);
-    return redirect("fail");
-  }
-});
-
-const handleSslcommerzStop = (finalStatus) => async (req, res) => {
-  const tranId = cleanText(req.body?.tran_id);
-
-  if (db && payments && tranId) {
-    await payments
-      .updateOne(
-        { tranId, status: "pending" },
-        { $set: { status: finalStatus, updatedAt: new Date() } }
-      )
-      .catch(() => {});
-  }
-
-  const paymentResult = finalStatus === "canceled" ? "cancel" : "fail";
-  res.redirect(`${clientUrl}/funding?payment=${paymentResult}`);
-};
-
-app.post("/api/payments/sslcommerz/fail", handleSslcommerzStop("failed"));
-app.post("/api/payments/sslcommerz/cancel", handleSslcommerzStop("canceled"));
 
 // ---------- Error handling ----------
 
