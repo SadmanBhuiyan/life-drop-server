@@ -35,3 +35,5 @@ build/
 Thumbs.db
 .vscode/
 .idea/
+
+.vercel
