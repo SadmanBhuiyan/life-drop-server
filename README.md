@@ -24,7 +24,7 @@ Express and MongoDB API for **Life Drop**, a blood donation platform that connec
 - Profile API with read-only email protection.
 - Funding API with manual fallback, optional Stripe Checkout and optional SSLCommerz checkout/callback validation.
 - ImgBB avatar upload endpoint.
-- Contact form storage and an AI blood donation chatbot (Google Gemini when `GEMINI_API_KEY` is set, built-in guide fallback otherwise).
+- Contact form storage and an AI blood donation chatbot (Google Gemini when `GEMINI_API_KEY` is set, built-in guide fallback otherwise). The chatbot also receives public-safe live website counts (open requests, active donors, total funding, pending blood groups/districts) so it can answer questions about the website without exposing private user data.
 - Rate limiting for public contact, chatbot and upload endpoints.
 - Configurable CORS origins and Vercel preview URL support.
 - JSON 404 and error handlers, plus graceful MongoDB shutdown in local mode.

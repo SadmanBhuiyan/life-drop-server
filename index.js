@@ -512,8 +512,202 @@ const aggregateStatusCounts = async (matchFilter = {}) => {
 
 // ---------- Contact and chatbot helpers ----------
 
-const getLocalChatReply = (rawMessage) => {
+// Public-safe aggregate data for the chatbot. No emails, addresses, messages
+// or donor identities are included.
+const getSiteSnapshot = async () => {
+  if (!db) return null;
+
+  try {
+    const [
+      statusRows,
+      totalUsers,
+      activeDonors,
+      pendingBloodGroups,
+      pendingDistricts,
+      fundingRows,
+    ] = await Promise.all([
+      donationRequests
+        .aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }])
+        .toArray(),
+      users.countDocuments({}),
+      users.countDocuments({
+        status: "active",
+        bloodGroup: { $in: BLOOD_GROUPS },
+      }),
+      donationRequests
+        .aggregate([
+          { $match: { status: "pending" } },
+          { $group: { _id: "$bloodGroup", count: { $sum: 1 } } },
+          { $sort: { count: -1 } },
+        ])
+        .toArray(),
+      donationRequests
+        .aggregate([
+          { $match: { status: "pending" } },
+          { $group: { _id: "$recipientDistrict", count: { $sum: 1 } } },
+          { $sort: { count: -1 } },
+          { $limit: 10 },
+        ])
+        .toArray(),
+      funds
+        .aggregate([{ $group: { _id: null, total: { $sum: "$amount" } } }])
+        .toArray(),
+    ]);
+
+    const statusCounts = statusCountsFromRows(statusRows);
+
+    return {
+      statusCounts,
+      totalRequests: REQUEST_STATUSES.reduce(
+        (sum, status) => sum + statusCounts[status],
+        0
+      ),
+      totalUsers,
+      activeDonors,
+      totalFunding: fundingRows[0]?.total || 0,
+      pendingBloodGroups: pendingBloodGroups.map((row) => ({
+        bloodGroup: row._id,
+        count: row.count,
+      })),
+      pendingDistricts: pendingDistricts.map((row) => ({
+        district: row._id,
+        count: row.count,
+      })),
+      updatedAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    console.error("Could not load site snapshot for chatbot:", error.message);
+    return null;
+  }
+};
+
+const formatPendingGroups = (snapshot) =>
+  snapshot.pendingBloodGroups.length
+    ? snapshot.pendingBloodGroups
+        .map((item) => `${item.bloodGroup}: ${item.count}`)
+        .join(", ")
+    : "none";
+
+const formatPendingDistricts = (snapshot) =>
+  snapshot.pendingDistricts.length
+    ? snapshot.pendingDistricts
+        .map((item) => `${item.district}: ${item.count}`)
+        .join(", ")
+    : "none";
+
+const getLocalChatReply = (rawMessage, snapshot = null) => {
   const message = rawMessage.toLowerCase();
+  const siteDataUnavailable =
+    "I cannot read live Life Drop website data right now because the server is not connected to the database.";
+
+  // ---------- Life Drop website help ----------
+
+  if (/(what is|about).*(life drop|website|site|app)/.test(message)) {
+    return "Life Drop is a blood donation platform where donors can find open requests, respond to donate, search donors by blood group and location, and support the organization through funding. Volunteers and admins can manage requests, users and roles from the dashboard.";
+  }
+
+  if (
+    /(how (do|can) i|where (do|can) i|how to|steps to).*(create|make|send|post).*(request|donation)|create (a )?donation request/.test(
+      message
+    )
+  ) {
+    return "To create a donation request, log in and open Dashboard → Create Donation Request. Fill in the recipient details, district, upazila, hospital, address, blood group, date, time and message, then press Send Request. Your name and email are added automatically and the request starts as pending.";
+  }
+
+  if (
+    /(how (do|can) i|how to|where).*(donate|respond).*(request|blood)|donate button|donation request details/.test(
+      message
+    )
+  ) {
+    return "Open the Donation Requests page, choose a pending request and press View. On the details page press Donate, check your read-only donor name and email, and confirm. The request then moves from pending to in progress.";
+  }
+
+  if (/(register|sign up|create (an )?account|join as a donor)/.test(message)) {
+    return "To join Life Drop, open the Register page and fill in your name, email, avatar (optional), blood group, district, upazila, password and confirm password. Every new account starts as an active donor.";
+  }
+
+  if (/(search|find).*(donor|donors)/.test(message)) {
+    return "Open the Search Donors page, choose a blood group, district and upazila, then press Search donors. No donor list is shown until you search, and results only include active donors.";
+  }
+
+  if (/(funding|give fund|donate money|support the organization)/.test(message) && !/(how much|how many|total|raised|received)/.test(message)) {
+    return "Log in and open the Funding page from the navbar. Press Give fund, enter an amount in BDT and confirm. The page also shows the full funding history with each supporter's name, amount and date.";
+  }
+
+  if (/(profile|edit profile|update profile)/.test(message)) {
+    return "Open Dashboard → Profile to view your details. Press Edit to update your name, avatar, blood group, district or upazila, then press Save. Your email address can never be changed.";
+  }
+
+  if (
+    /(role|admin|volunteer)/.test(message) &&
+    /(what|how|become|difference|permission|can do)/.test(message)
+  ) {
+    return "Life Drop has three roles: donors can create requests, respond to requests and manage their profile; volunteers can view/filter all requests and update donation status only; admins can manage all users (block/unblock and promote roles) and manage all donation requests.";
+  }
+
+  // ---------- Live website counts ----------
+
+  const bloodGroupMatch = rawMessage.match(
+    /\b(AB|A|B|O)\s?([+-])(?![A-Za-z0-9])/i
+  );
+  if (
+    bloodGroupMatch &&
+    /(request|open|pending|how many|count|need)/.test(message)
+  ) {
+    if (!snapshot) return siteDataUnavailable;
+
+    const group = `${bloodGroupMatch[1].toUpperCase()}${bloodGroupMatch[2]}`;
+    const found = snapshot.pendingBloodGroups.find(
+      (item) => item.bloodGroup === group
+    );
+    const count = found?.count || 0;
+
+    return `There ${count === 1 ? "is" : "are"} ${count} pending (open) donation ${count === 1 ? "request" : "requests"} for blood group ${group} on Life Drop right now.`;
+  }
+
+  if (snapshot && /(request|open|pending)/.test(message)) {
+    const districtMatch = snapshot.pendingDistricts.find((item) =>
+      message.includes(String(item.district).toLowerCase())
+    );
+
+    if (districtMatch) {
+      return `There ${districtMatch.count === 1 ? "is" : "are"} ${districtMatch.count} pending (open) donation ${districtMatch.count === 1 ? "request" : "requests"} in ${districtMatch.district} on Life Drop right now.`;
+    }
+  }
+
+  if (
+    /(how many|total|number of|count).*(request|donation request)|(open|pending).*(request|donation request)|(request|donation request).*(open|pending|total)/.test(
+      message
+    )
+  ) {
+    if (!snapshot) return siteDataUnavailable;
+
+    const counts = snapshot.statusCounts;
+    const pendingLabel = counts.pending === 1 ? "request" : "requests";
+    return `On Life Drop right now there ${counts.pending === 1 ? "is" : "are"} ${counts.pending} pending (open) donation ${pendingLabel}, ${counts.inprogress} in progress, ${counts.done} done and ${counts.canceled} canceled (${snapshot.totalRequests} total). Pending requests by blood group: ${formatPendingGroups(snapshot)}. Pending requests by district: ${formatPendingDistricts(snapshot)}.`;
+  }
+
+  if (
+    /(how many|total|number of|count).*(donor|user|account)|(active|total).*(donor|user|account)/.test(
+      message
+    )
+  ) {
+    if (!snapshot) return siteDataUnavailable;
+
+    return `Life Drop currently has ${snapshot.activeDonors} active ${snapshot.activeDonors === 1 ? "donor" : "donors"} and ${snapshot.totalUsers} registered user ${snapshot.totalUsers === 1 ? "account" : "accounts"}.`;
+  }
+
+  if (
+    /(total|how much|how many).*(fund|funding|money)|(fund|funding).*(total|raised|received)/.test(
+      message
+    )
+  ) {
+    if (!snapshot) return siteDataUnavailable;
+
+    return `Life Drop has received ${snapshot.totalFunding} BDT in funding so far. Logged-in users can see the full funding history on the Funding page.`;
+  }
+
+  // ---------- General blood donation knowledge ----------
 
   if (/(eligib|who can|can i donate|age|weight|diabet|pregnan|tattoo|medicine)/.test(message)) {
     return "In general, blood donors should be healthy adults (usually 18-65 years old), weigh at least 50 kg, and have safe hemoglobin levels. Some medicines, recent surgery, pregnancy, certain illnesses or recent tattoos may delay donation. A doctor or blood bank staff will do a quick screening before you donate.";
@@ -547,22 +741,31 @@ const getLocalChatReply = (rawMessage) => {
     return "One blood donation can help save up to three lives. Donors also get a basic health check during screening. Regular donors should still keep a healthy diet and enough iron.";
   }
 
-  return "I can help with basic blood donation questions such as donor eligibility, how to prepare, what happens during donation, aftercare, how often you can donate, and blood group basics. Could you tell me which of these you would like to know about?";
+  return "I can help with blood donation questions (eligibility, preparation, the donation process, aftercare and blood groups) and Life Drop website questions such as how many requests are open, how many donors are active, how to create a request, donate, search donors, fund the organization or update your profile. What would you like to know?";
 };
 
 const CHAT_DISCLAIMER =
   "This is general blood donation information, not medical advice. Please consult a healthcare professional for personal medical advice.";
 
+const buildSiteContext = (snapshot) => {
+  if (!snapshot) {
+    return "\n\nLive Life Drop website data is currently unavailable (the database is not connected). Do not invent any website counts.";
+  }
+
+  return `\n\nLive Life Drop website data (updated ${snapshot.updatedAt}):\n- Pending (open) donation requests: ${snapshot.statusCounts.pending}\n- In-progress donation requests: ${snapshot.statusCounts.inprogress}\n- Done donation requests: ${snapshot.statusCounts.done}\n- Canceled donation requests: ${snapshot.statusCounts.canceled}\n- Total donation requests: ${snapshot.totalRequests}\n- Active donors: ${snapshot.activeDonors}\n- Total user accounts: ${snapshot.totalUsers}\n- Total funding received: ${snapshot.totalFunding} BDT\n- Pending requests by blood group: ${formatPendingGroups(snapshot)}\n- Pending requests by district: ${formatPendingDistricts(snapshot)}\nUse these exact numbers when the user asks about the website. If the user asks for a count or data that is not above, say you do not have that information instead of inventing it. Never reveal private personal details such as emails, phone numbers, full addresses, request messages or donor identities.`;
+};
+
 async function getChatReply(message) {
+  const snapshot = await getSiteSnapshot();
   const apiKey = process.env.GEMINI_API_KEY;
 
   if (!apiKey) {
-    return { reply: getLocalChatReply(message), source: "guide" };
+    return { reply: getLocalChatReply(message, snapshot), source: "guide" };
   }
 
   const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
   const systemPrompt =
-    "You are the Life Drop blood donation assistant. Answer briefly and clearly using simple, beginner-friendly language about blood donation eligibility, preparation, the donation process, aftercare and general blood group facts. Do not diagnose or prescribe. Always remind the user to consult a healthcare professional for personal medical advice. Keep replies under 180 words.";
+    `You are the Life Drop assistant for both general blood donation questions and questions about the Life Drop website itself (registering, logging in, creating donation requests, donating to a request, searching donors, funding, profile, dashboard roles and live aggregate website counts). Answer briefly and clearly using simple, beginner-friendly language. Do not diagnose or prescribe. Always remind the user to consult a healthcare professional for personal medical advice. Keep replies under 180 words.${buildSiteContext(snapshot)}`;
 
   try {
     const response = await fetch(
@@ -593,7 +796,7 @@ async function getChatReply(message) {
     return { reply, source: "ai" };
   } catch (error) {
     console.error("Chatbot AI request failed, using built-in guide:", error.message);
-    return { reply: getLocalChatReply(message), source: "guide" };
+    return { reply: getLocalChatReply(message, snapshot), source: "guide" };
   }
 }
 
